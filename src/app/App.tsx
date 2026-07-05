@@ -8,7 +8,8 @@ import {
 import {
   format, startOfMonth, endOfMonth, startOfWeek, endOfWeek,
   eachDayOfInterval, isSameDay, isSameMonth, addMonths, subMonths,
-  addWeeks, subWeeks, addDays, subDays, isToday, parseISO, differenceInCalendarDays
+  addWeeks, subWeeks, addDays, subDays, addYears, isToday, isBefore, isAfter,
+  parseISO, differenceInCalendarDays
 } from "date-fns";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -37,6 +38,8 @@ interface CalEvent {
   notes?: string;
   reminder?: string;
   repeat?: string;
+  repeatUntil?: string; // last date the recurrence is allowed to land on; unset = repeats indefinitely
+  seriesId?: string;    // set only on a *generated* recurrence occurrence — points back to the real stored event's id
 }
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -158,6 +161,87 @@ const greeting = (d: Date) => {
   return         { text: "Good evening",     emoji: "🌆" };
 };
 
+// ─── Recurrence expansion ──────────────────────────────────────────────────────
+//
+// Events are stored once (with a `repeat` rule and optional `repeatUntil` stop
+// date) — they are never duplicated in state. Whenever a screen needs to show a
+// date range, it calls expandEvents() to materialize the individual occurrences
+// that fall inside that range. The very first occurrence keeps the event's real
+// id/object so editing, deleting, and dragging it behaves exactly like a normal
+// event. Every later occurrence is a lightweight copy tagged with `seriesId`
+// pointing back to the real event, since editing/dragging a single future
+// occurrence isn't supported — clicking one opens the real (series) event.
+function firstOccurrenceOnOrAfter(base: Date, rangeStart: Date, repeat: string): Date {
+  if (!isBefore(base, rangeStart)) return base;
+  let candidate = base;
+  switch (repeat) {
+    case "Daily":
+      return addDays(base, differenceInCalendarDays(rangeStart, base));
+    case "Weekly": {
+      const weeks = Math.floor(differenceInCalendarDays(rangeStart, base) / 7);
+      candidate = addWeeks(base, Math.max(0, weeks));
+      while (isBefore(candidate, rangeStart)) candidate = addWeeks(candidate, 1);
+      return candidate;
+    }
+    case "Monthly": {
+      const months = (rangeStart.getFullYear() - base.getFullYear()) * 12 + (rangeStart.getMonth() - base.getMonth());
+      candidate = addMonths(base, Math.max(0, months - 1));
+      while (isBefore(candidate, rangeStart)) candidate = addMonths(candidate, 1);
+      return candidate;
+    }
+    case "Yearly": {
+      const years = rangeStart.getFullYear() - base.getFullYear();
+      candidate = addYears(base, Math.max(0, years - 1));
+      while (isBefore(candidate, rangeStart)) candidate = addYears(candidate, 1);
+      return candidate;
+    }
+    default:
+      return base;
+  }
+}
+
+function expandEvents(events: CalEvent[], rangeStart: Date, rangeEnd: Date): CalEvent[] {
+  const out: CalEvent[] = [];
+  for (const ev of events) {
+    if (!ev.repeat || ev.repeat === "Never") {
+      out.push(ev);
+      continue;
+    }
+    const base = parseISO(ev.date);
+    const durationDays = ev.endDate ? differenceInCalendarDays(parseISO(ev.endDate), base) : 0;
+    const seriesEnd = ev.repeatUntil ? parseISO(ev.repeatUntil) : addYears(rangeEnd, 2);
+    const genEnd = isBefore(seriesEnd, rangeEnd) ? seriesEnd : rangeEnd;
+
+    let cursor = firstOccurrenceOnOrAfter(base, rangeStart, ev.repeat);
+    let guard = 0;
+    while (!isAfter(cursor, genEnd) && guard < 400) {
+      const occEnd = durationDays > 0 ? addDays(cursor, durationDays) : cursor;
+      if (!isBefore(occEnd, rangeStart) && !isAfter(cursor, rangeEnd)) {
+        out.push(
+          isSameDay(cursor, base)
+            ? ev
+            : {
+                ...ev,
+                id: `${ev.id}::${format(cursor, "yyyy-MM-dd")}`,
+                seriesId: ev.id,
+                date: format(cursor, "yyyy-MM-dd"),
+                endDate: durationDays > 0 ? format(occEnd, "yyyy-MM-dd") : undefined,
+              }
+        );
+      }
+      switch (ev.repeat) {
+        case "Daily":   cursor = addDays(cursor, 1); break;
+        case "Weekly":  cursor = addWeeks(cursor, 1); break;
+        case "Monthly": cursor = addMonths(cursor, 1); break;
+        case "Yearly":  cursor = addYears(cursor, 1); break;
+        default: guard = 400; break;
+      }
+      guard++;
+    }
+  }
+  return out;
+}
+
 // ─── Toggle ───────────────────────────────────────────────────────────────────
 
 function Toggle({ on, onToggle }: { on: boolean; onToggle: () => void }) {
@@ -276,6 +360,7 @@ function EventRow({
       <div className="flex-1 min-w-0">
         <p className="font-semibold text-sm truncate flex items-center gap-1.5" style={{ color: "var(--foreground)" }}>
           {event.title}
+          {event.repeat && event.repeat !== "Never" && <Repeat size={10} className="flex-shrink-0" style={{ color: "var(--muted-foreground)" }} />}
           {event.reminder && <Bell size={10} className="flex-shrink-0" style={{ color: "var(--accent-foreground)" }} />}
         </p>
         <p className="text-xs mt-0.5" style={{ color: "var(--muted-foreground)" }}>
@@ -303,6 +388,10 @@ function MiniCalendar({
 }: { value: string; onChange: (d: string) => void; events?: CalEvent[] }) {
   const [month, setMonth] = useState(() => startOfMonth(value ? parseISO(value) : new Date()));
   const days = eachDayOfInterval({ start: startOfWeek(month), end: endOfWeek(endOfMonth(month)) });
+  const expanded = useMemo(
+    () => (events ? expandEvents(events, days[0], days[days.length - 1]) : undefined),
+    [events, days[0]?.getTime(), days[days.length - 1]?.getTime()]
+  );
 
   return (
     <div className="rounded-2xl overflow-hidden p-3" style={{ backgroundColor: "var(--muted)" }}>
@@ -328,7 +417,7 @@ function MiniCalendar({
           const sel = ds === value;
           const tod = isToday(day);
           const inM = isSameMonth(day, month);
-          const hasEv = events?.some(e => isEventOnDay(e, day));
+          const hasEv = expanded?.some(e => isEventOnDay(e, day));
           return (
             <button
               key={i}
@@ -373,7 +462,9 @@ function EventModal({ event, initialDate, categories, events, onSave, onDelete, 
   const [catId,      setCatId]      = useState(event?.categoryId || categories[0]?.id || "");
   const [notes,      setNotes]      = useState(event?.notes || "");
   const [reminder,   setReminder]   = useState(event?.reminder || "None");
-  const [repeat,     setRepeat]     = useState(event?.repeat || "Never");
+  const [repeat,       setRepeat]       = useState(event?.repeat || "Never");
+  const [repeatUntil,  setRepeatUntil]  = useState(event?.repeatUntil || "");
+  const [showRepeatCal, setShowRepeatCal] = useState(false);
   const [showCal,    setShowCal]    = useState(false);
   const [isRange,    setIsRange]    = useState(!!event?.endDate);
   const [endDate,    setEndDate]    = useState(event?.endDate || "");
@@ -396,6 +487,7 @@ function EventModal({ event, initialDate, categories, events, onSave, onDelete, 
       notes:    notes.trim() || undefined,
       reminder: reminder !== "None" ? reminder : undefined,
       repeat:   repeat !== "Never" ? repeat : undefined,
+      repeatUntil: repeat !== "Never" && repeatUntil ? repeatUntil : undefined,
     });
     onClose();
   };
@@ -613,13 +705,57 @@ function EventModal({ event, initialDate, categories, events, onSave, onDelete, 
           </div>
 
           {/* Repeat */}
-          <div className="flex items-center justify-between py-3">
-            <div className="flex items-center gap-3">
-              <Repeat size={17} style={{ color: "var(--muted-foreground)" }} />
-              <span className="text-sm font-medium" style={{ color: "var(--foreground)" }}>Repeat</span>
+          <div className={repeat !== "Never" ? "py-3 border-b" : "py-3"} style={{ borderColor: "var(--border)" }}>
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <Repeat size={17} style={{ color: "var(--muted-foreground)" }} />
+                <span className="text-sm font-medium" style={{ color: "var(--foreground)" }}>Repeat</span>
+              </div>
+              <Dropdown
+                value={repeat}
+                options={REPEAT_OPTIONS}
+                onChange={v => { setRepeat(v); if (v === "Never") setRepeatUntil(""); }}
+              />
             </div>
-            <Dropdown value={repeat} options={REPEAT_OPTIONS} onChange={setRepeat} />
           </div>
+
+          {/* Repeat until — only relevant once a recurrence is chosen */}
+          {repeat !== "Never" && (
+            <div className="py-3 pl-8">
+              <div className="w-full flex items-center justify-between">
+                <button
+                  onClick={() => setShowRepeatCal(v => !v)}
+                  className="flex-1 flex items-center gap-3 text-left min-w-0"
+                >
+                  <span className="text-xs font-semibold flex-shrink-0" style={{ color: "var(--muted-foreground)" }}>Ends</span>
+                  <span className="text-sm font-medium truncate" style={{ color: "var(--foreground)" }}>
+                    {repeatUntil ? format(parseISO(repeatUntil), "MMM d, yyyy") : "Never"}
+                  </span>
+                </button>
+                <div className="flex items-center gap-1 flex-shrink-0">
+                  {repeatUntil && (
+                    <button
+                      onClick={() => { setRepeatUntil(""); setShowRepeatCal(false); }}
+                      className="p-1 rounded-full"
+                      style={{ color: "var(--muted-foreground)" }}
+                    >
+                      <X size={13} />
+                    </button>
+                  )}
+                  <ChevronDown
+                    size={15}
+                    className="transition-transform"
+                    style={{ color: "var(--muted-foreground)", transform: showRepeatCal ? "rotate(180deg)" : "none" }}
+                  />
+                </div>
+              </div>
+              {showRepeatCal && (
+                <div className="mt-3">
+                  <MiniCalendar value={repeatUntil || date} onChange={d => { setRepeatUntil(d); setShowRepeatCal(false); }} events={events} />
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </motion.div>
     </div>
@@ -687,6 +823,7 @@ function EventDetail({
               <div className="flex items-center gap-3 text-sm" style={{ color: "var(--foreground)" }}>
                 <Repeat size={15} style={{ color: "var(--muted-foreground)" }} />
                 {event.repeat}
+                {event.repeatUntil && ` until ${format(parseISO(event.repeatUntil), "MMM d, yyyy")}`}
               </div>
             )}
             {event.notes && (
@@ -722,21 +859,24 @@ function EventDetail({
 // ─── HomeScreen ───────────────────────────────────────────────────────────────
 
 function HomeScreen({
-  events, categories, selectedDate, onDateSelect, onEventClick, onAddEvent,
+  events, categories, onEventClick, onAddEvent,
 }: {
-  events: CalEvent[]; categories: Category[]; selectedDate: Date;
-  onDateSelect: (d: Date) => void; onEventClick: (e: CalEvent) => void; onAddEvent: (d?: Date) => void;
+  events: CalEvent[]; categories: Category[];
+  onEventClick: (e: CalEvent) => void; onAddEvent: (d?: Date) => void;
 }) {
   const now = new Date();
-  const isViewingToday = isSameDay(selectedDate, now);
-  const agendaEvents = eventsForDay(events, selectedDate);
+  // Repeating events are stored once — expand them across the relevant window
+  // so "Today" and "Upcoming" actually surface their future occurrences.
+  const todayEvents = useMemo(() => eventsForDay(expandEvents(events, now, now), now), [events]);
   const upcoming = useMemo(() => {
-    const today = format(now, "yyyy-MM-dd");
-    return events.filter(e => e.date > today).sort((a, b) => a.date.localeCompare(b.date)).slice(0, 6);
+    const rangeStart = addDays(now, 1);
+    const rangeEnd = addDays(now, 365);
+    const todayStr = format(now, "yyyy-MM-dd");
+    return expandEvents(events, rangeStart, rangeEnd)
+      .filter(e => e.date > todayStr)
+      .sort((a, b) => a.date.localeCompare(b.date) || (a.startTime || "").localeCompare(b.startTime || ""))
+      .slice(0, 6);
   }, [events]);
-
-  const calMonth = startOfMonth(now);
-  const calDays = eachDayOfInterval({ start: startOfWeek(calMonth), end: endOfWeek(endOfMonth(calMonth)) });
 
   return (
     <div className="flex flex-col gap-6 px-4 sm:px-6 pb-28 w-full max-w-xl mx-auto">
@@ -750,77 +890,26 @@ function HomeScreen({
         </h1>
       </div>
 
-      {/* Mini Month */}
-      <div className="rounded-3xl p-4 shadow-sm border" style={{ backgroundColor: "var(--card)", borderColor: "var(--border)" }}>
-        <div className="flex items-center justify-between mb-3">
-          <span className="text-sm font-bold" style={{ color: "var(--foreground)" }}>{format(calMonth, "MMMM yyyy")}</span>
-          <div className="flex gap-0 w-full justify-around ml-4">
-            {["S","M","T","W","T","F","S"].map((d, i) => (
-              <span key={i} className="w-8 text-center text-[10px] font-semibold" style={{ color: "var(--muted-foreground)" }}>{d}</span>
-            ))}
-          </div>
-        </div>
-        <div className="grid grid-cols-7">
-          {calDays.map((day, i) => {
-            const ds = format(day, "yyyy-MM-dd");
-            const hasEv = events.some(e => isEventOnDay(e, day));
-            const sel = isSameDay(day, selectedDate);
-            const tod = isToday(day);
-            const inM = isSameMonth(day, calMonth);
-            return (
-              <button
-                key={i}
-                onClick={() => onDateSelect(day)}
-                className="aspect-square flex flex-col items-center justify-center rounded-full relative text-xs font-medium transition-all"
-                style={{
-                  backgroundColor: sel ? PRIMARY : tod && !sel ? PRIMARY + "15" : undefined,
-                  color: sel ? "#fff" : tod ? PRIMARY : inM ? "var(--foreground)" : "var(--muted-foreground)",
-                  opacity: inM ? 1 : 0.25,
-                }}
-              >
-                {format(day, "d")}
-                {hasEv && !sel && (
-                  <span className="absolute bottom-0.5 w-1 h-1 rounded-full" style={{ backgroundColor: tod ? PRIMARY : "var(--muted-foreground)" }} />
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Today / selected day agenda — reacts to the date tapped in the mini month above */}
+      {/* Today */}
       <div>
         <div className="flex items-center justify-between mb-3">
-          <h2 className="text-base font-bold" style={{ color: "var(--foreground)" }}>
-            {isViewingToday ? "Today" : format(selectedDate, "EEEE, MMM d")}
-          </h2>
-          <div className="flex items-center gap-2">
-            {!isViewingToday && (
-              <button
-                onClick={() => onDateSelect(now)}
-                className="text-xs font-semibold px-2.5 py-1.5 rounded-full"
-                style={{ color: "var(--muted-foreground)" }}
-              >
-                Back to Today
-              </button>
-            )}
-            <button
-              onClick={() => onAddEvent(selectedDate)}
-              className="text-xs font-bold px-3 py-1.5 rounded-full"
-              style={{ backgroundColor: PRIMARY + "15", color: PRIMARY }}
-            >
-              + Add
-            </button>
-          </div>
+          <h2 className="text-base font-bold" style={{ color: "var(--foreground)" }}>Today</h2>
+          <button
+            onClick={() => onAddEvent(now)}
+            className="text-xs font-bold px-3 py-1.5 rounded-full"
+            style={{ backgroundColor: PRIMARY + "15", color: PRIMARY }}
+          >
+            + Add
+          </button>
         </div>
-        {agendaEvents.length === 0 ? (
+        {todayEvents.length === 0 ? (
           <div className="text-center py-10 rounded-3xl border" style={{ borderColor: "var(--border)", color: "var(--muted-foreground)" }}>
             <CalendarDays size={30} className="mx-auto mb-2 opacity-20" />
-            <p className="text-sm">{isViewingToday ? "No events today — enjoy!" : "No events on this day"}</p>
+            <p className="text-sm">No events today — enjoy!</p>
           </div>
         ) : (
           <div className="space-y-2">
-            {agendaEvents.map(ev => (
+            {todayEvents.map(ev => (
               <EventRow key={ev.id} event={ev} cat={categories.find(c => c.id === ev.categoryId)} onClick={() => onEventClick(ev)} />
             ))}
           </div>
@@ -880,6 +969,8 @@ function MonthView({
   const days = eachDayOfInterval({ start: startOfWeek(startOfMonth(month)), end: endOfWeek(endOfMonth(month)) });
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverDs, setDragOverDs] = useState<string | null>(null);
+  // Materialize recurrence occurrences that fall within the visible month grid.
+  const expanded = useMemo(() => expandEvents(events, days[0], days[days.length - 1]), [events, month]);
 
   return (
     <div className="flex flex-col flex-1 overflow-hidden px-2 pb-4">
@@ -911,7 +1002,7 @@ function MonthView({
       <div className="grid grid-cols-7 flex-1 gap-px auto-rows-fr" style={{ gridTemplateRows: `repeat(${Math.ceil(days.length / 7)}, minmax(0, 1fr))` }}>
         {days.map((day, i) => {
           const ds = format(day, "yyyy-MM-dd");
-          const dayEvs = events.filter(e => isEventOnDay(e, day));
+          const dayEvs = expanded.filter(e => isEventOnDay(e, day));
           const sel = isSameDay(day, selectedDate);
           const tod = isToday(day);
           const inM = isSameMonth(day, month);
@@ -954,11 +1045,11 @@ function MonthView({
                   return (
                     <div
                       key={ev.id}
-                      draggable
+                      draggable={!ev.seriesId}
                       onDragStart={e => { e.stopPropagation(); e.dataTransfer.effectAllowed = "move"; setDraggingId(ev.id); }}
                       onDragEnd={() => { setDraggingId(null); setDragOverDs(null); }}
                       onClick={e => { e.stopPropagation(); onEventClick(ev); }}
-                      className="w-full rounded text-[10px] px-1 py-px truncate font-semibold leading-tight cursor-grab active:cursor-grabbing"
+                      className={`w-full rounded text-[10px] px-1 py-px truncate font-semibold leading-tight ${ev.seriesId ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"}`}
                       style={{ backgroundColor: color + "25", color, opacity: draggingId === ev.id ? 0.4 : 1 }}
                     >
                       {ev.title}
@@ -995,6 +1086,8 @@ function WeekView({
   const scrollRef = useRef<HTMLDivElement>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   useEffect(() => { if (scrollRef.current) scrollRef.current.scrollTop = (8 - DAY_START) * HOUR_HEIGHT; }, []);
+  // Materialize recurrence occurrences that fall within the visible week.
+  const expanded = useMemo(() => expandEvents(events, ws, endOfWeek(ws)), [events, week]);
 
   const evStyle = (ev: CalEvent) => {
     const s = parseTimeMins(ev.startTime || "00:00");
@@ -1067,7 +1160,7 @@ function WeekView({
         <div className="text-[10px] flex items-center justify-center" style={{ color: "var(--muted-foreground)" }}>all</div>
         {weekDays.map((day, i) => (
           <div key={i} className="px-0.5 space-y-px">
-            {eventsForDay(events, day).filter(e => e.allDay).map(ev => {
+            {eventsForDay(expanded, day).filter(e => e.allDay).map(ev => {
               const cat = categories.find(c => c.id === ev.categoryId);
               const color = cat?.color || PRIMARY;
               return (
@@ -1107,18 +1200,18 @@ function WeekView({
               {hours.map((_, i) => (
                 <div key={i} className="absolute w-full border-t" style={{ top: i * HOUR_HEIGHT, borderColor: "var(--border)" }} />
               ))}
-              {eventsForDay(events, day).filter(e => !e.allDay && e.startTime).map(ev => {
+              {eventsForDay(expanded, day).filter(e => !e.allDay && e.startTime).map(ev => {
                 const cat = categories.find(c => c.id === ev.categoryId);
                 const color = cat?.color || PRIMARY;
                 const { top, height } = evStyle(ev);
                 return (
                   <div
                     key={ev.id}
-                    draggable
+                    draggable={!ev.seriesId}
                     onDragStart={e => { e.dataTransfer.effectAllowed = "move"; setDraggingId(ev.id); }}
                     onDragEnd={() => setDraggingId(null)}
                     onClick={() => onEventClick(ev)}
-                    className="absolute left-0.5 right-0.5 rounded-lg px-1.5 py-1 cursor-grab active:cursor-grabbing overflow-hidden z-10 transition-all hover:opacity-90"
+                    className={`absolute left-0.5 right-0.5 rounded-lg px-1.5 py-1 overflow-hidden z-10 transition-all hover:opacity-90 ${ev.seriesId ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"}`}
                     style={{ top, height, backgroundColor: color + "22", borderLeft: `2.5px solid ${color}`, opacity: draggingId === ev.id ? 0.4 : 1 }}
                   >
                     <p className="text-[10px] font-bold truncate leading-tight" style={{ color }}>{ev.title}</p>
@@ -1143,7 +1236,9 @@ function DayView({
   onDateSelect: (d: Date) => void; onEventClick: (e: CalEvent) => void;
   onEventMove: (id: string, newDate: string, newStart?: string, newEnd?: string) => void;
 }) {
-  const dayEvs = eventsForDay(events, selectedDate);
+  // Materialize recurrence occurrences that fall on the visible day.
+  const expanded = useMemo(() => expandEvents(events, selectedDate, selectedDate), [events, selectedDate]);
+  const dayEvs = eventsForDay(expanded, selectedDate);
   const timeEvs = dayEvs.filter(e => !e.allDay && e.startTime);
   const allDayEvs = dayEvs.filter(e => e.allDay);
   const hours = Array.from({ length: DAY_END - DAY_START }, (_, i) => i + DAY_START);
@@ -1235,11 +1330,11 @@ function DayView({
               return (
                 <button
                   key={ev.id}
-                  draggable
+                  draggable={!ev.seriesId}
                   onDragStart={e => { e.dataTransfer.effectAllowed = "move"; setDraggingId(ev.id); }}
                   onDragEnd={() => setDraggingId(null)}
                   onClick={() => onEventClick(ev)}
-                  className="absolute left-0 right-0 rounded-2xl px-3 py-2 text-left overflow-hidden transition-all hover:opacity-90 active:scale-[0.99] cursor-grab active:cursor-grabbing"
+                  className={`absolute left-0 right-0 rounded-2xl px-3 py-2 text-left overflow-hidden transition-all hover:opacity-90 active:scale-[0.99] ${ev.seriesId ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"}`}
                   style={{ top, height, backgroundColor: color + "18", borderLeft: `3px solid ${color}`, opacity: draggingId === ev.id ? 0.4 : 1 }}
                 >
                   <p className="text-sm font-bold leading-tight" style={{ color }}>{ev.title}</p>
@@ -1271,7 +1366,10 @@ function CalendarScreen({
   const [view, setView] = useState<CalView>("month");
   const [month, setMonth] = useState(() => startOfMonth(selectedDate));
   const [week, setWeek] = useState(selectedDate);
-  const dayAgenda = eventsForDay(events, selectedDate);
+  const dayAgenda = useMemo(
+    () => eventsForDay(expandEvents(events, selectedDate, selectedDate), selectedDate),
+    [events, selectedDate]
+  );
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
@@ -2056,6 +2154,15 @@ export default function App() {
   const openAdd = (d?: Date) => { setEditEvent(null); setModalDate(d || selectedDate); setShowModal(true); };
   const openEdit = (e: CalEvent) => { setEditEvent(e); setViewEvent(null); setShowModal(true); };
 
+  // Calendar views render generated recurrence occurrences (see expandEvents),
+  // which carry a synthetic id + seriesId rather than the real stored event's
+  // id. Always resolve back to the real event before viewing/editing/deleting,
+  // since only the series as a whole can be edited (not a single occurrence).
+  const openEventDetail = (e: CalEvent) => {
+    const real = events.find(x => x.id === (e.seriesId || e.id));
+    setViewEvent(real || e);
+  };
+
   // Drag-and-drop rescheduling from the calendar views. Preserves a multi-day
   // event's duration when it's dropped on a new start date.
   const moveEvent = (id: string, newDate: string, newStart?: string, newEnd?: string) => {
@@ -2162,15 +2269,14 @@ export default function App() {
         <main className="flex-1 flex flex-col overflow-hidden relative">
           <div className="flex-1 overflow-y-auto" style={{ scrollbarWidth: "none" }}>
             {tab === "home" && (
-              <HomeScreen events={events} categories={categories} selectedDate={selectedDate}
-                onDateSelect={setSelectedDate} onEventClick={setViewEvent} onAddEvent={openAdd} />
+              <HomeScreen events={events} categories={categories} onEventClick={openEventDetail} onAddEvent={openAdd} />
             )}
             {tab === "calendar" && (
               <CalendarScreen events={events} categories={categories} selectedDate={selectedDate}
-                onDateSelect={setSelectedDate} onEventClick={setViewEvent} onEventMove={moveEvent} onAddEvent={openAdd} />
+                onDateSelect={setSelectedDate} onEventClick={openEventDetail} onEventMove={moveEvent} onAddEvent={openAdd} />
             )}
             {tab === "search" && (
-              <SearchScreen events={events} categories={categories} onEventClick={setViewEvent} />
+              <SearchScreen events={events} categories={categories} onEventClick={openEventDetail} />
             )}
             {tab === "categories" && (
               <CategoriesScreen categories={categories} events={events} onUpdate={setCategories} onReassignEvents={reassignEventsCategory} />
