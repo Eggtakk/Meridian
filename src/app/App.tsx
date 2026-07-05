@@ -3,7 +3,7 @@ import { motion } from "motion/react";
 import {
   Home, CalendarDays, Search, Settings, Plus, ChevronLeft, ChevronRight,
   Clock, Bell, X, Trash2, Sun, Moon, User, Tag, Check,
-  Repeat, FileText, ChevronDown, ArrowLeft, Edit2, GripVertical, Merge
+  Repeat, FileText, ChevronDown, ArrowLeft, Edit2, GripVertical, Merge, ListChecks
 } from "lucide-react";
 import {
   format, startOfMonth, endOfMonth, startOfWeek, endOfWeek,
@@ -26,6 +26,12 @@ interface Category {
   parentId?: string; // present only for a single level of nesting (child categories)
 }
 
+interface ChecklistItem {
+  id: string;
+  text: string;
+  done: boolean;
+}
+
 interface CalEvent {
   id: string;
   title: string;
@@ -40,6 +46,7 @@ interface CalEvent {
   repeat?: string;
   repeatUntil?: string; // last date the recurrence is allowed to land on; unset = repeats indefinitely
   seriesId?: string;    // set only on a *generated* recurrence occurrence — points back to the real stored event's id
+  checklist?: ChecklistItem[];
 }
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -98,6 +105,7 @@ const uid = () => Math.random().toString(36).slice(2, 11);
 // Local-only "account" — just enough to remember the person's email between
 // visits so the login screen can tell a first-time visit from a returning one.
 const ACCOUNT_KEY = "meridian_account_email";
+const PASSWORD_HASH_KEY = "meridian_account_password_hash";
 const getSavedAccount = (): string | null => {
   try { return localStorage.getItem(ACCOUNT_KEY); } catch { return null; }
 };
@@ -105,7 +113,26 @@ const saveAccount = (email: string) => {
   try { localStorage.setItem(ACCOUNT_KEY, email); } catch {}
 };
 const clearAccount = () => {
-  try { localStorage.removeItem(ACCOUNT_KEY); } catch {}
+  try {
+    localStorage.removeItem(ACCOUNT_KEY);
+    localStorage.removeItem(PASSWORD_HASH_KEY);
+  } catch {}
+};
+
+// Passwords are hashed (SHA-256) before they ever touch localStorage — this is
+// a device-lock for a personal, no-backend app, not real server-side auth, but
+// it does stop someone from opening the app on this device with just your
+// email. Nothing is ever stored or sent in plain text.
+async function hashPassword(pw: string): Promise<string> {
+  const bytes = new TextEncoder().encode(pw);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, "0")).join("");
+}
+const getSavedPasswordHash = (): string | null => {
+  try { return localStorage.getItem(PASSWORD_HASH_KEY); } catch { return null; }
+};
+const savePasswordHash = (hash: string) => {
+  try { localStorage.setItem(PASSWORD_HASH_KEY, hash); } catch {}
 };
 
 // Generic localStorage persistence for the app's actual data (events, categories,
@@ -340,11 +367,29 @@ function CategoryChip({
   );
 }
 
+// ─── ChecklistProgress ────────────────────────────────────────────────────────
+// Shown only on the Home screen's Today/Upcoming rows and the Calendar screen's
+// selected-day agenda — everywhere else stays clutter-free per design.
+
+function ChecklistProgress({ checklist }: { checklist: ChecklistItem[] }) {
+  const done = checklist.filter(i => i.done).length;
+  const total = checklist.length;
+  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+  return (
+    <div className="mt-1.5 flex items-center gap-2">
+      <div className="flex-1 h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: "var(--muted)" }}>
+        <div className="h-full rounded-full transition-all" style={{ width: `${pct}%`, backgroundColor: PRIMARY }} />
+      </div>
+      <span className="text-[10px] font-semibold flex-shrink-0" style={{ color: "var(--muted-foreground)" }}>{pct}%</span>
+    </div>
+  );
+}
+
 // ─── EventRow ─────────────────────────────────────────────────────────────────
 
 function EventRow({
-  event, cat, onClick, compact,
-}: { event: CalEvent; cat?: Category; onClick: () => void; compact?: boolean }) {
+  event, cat, onClick, compact, showProgress,
+}: { event: CalEvent; cat?: Category; onClick: () => void; compact?: boolean; showProgress?: boolean }) {
   const color = cat?.color || PRIMARY;
   return (
     <button
@@ -368,6 +413,9 @@ function EventRow({
           {!event.allDay && event.endTime ? ` – ${fmtTime(event.endTime)}` : ""}
           {event.endDate ? ` · until ${format(parseISO(event.endDate), "MMM d")}` : ""}
         </p>
+        {showProgress && event.checklist && event.checklist.length > 0 && (
+          <ChecklistProgress checklist={event.checklist} />
+        )}
       </div>
       {cat && (
         <span
@@ -461,6 +509,8 @@ function EventModal({ event, initialDate, categories, events, onSave, onDelete, 
   const [endTime,    setEndTime]    = useState(event?.endTime || "10:00");
   const [catId,      setCatId]      = useState(event?.categoryId || categories[0]?.id || "");
   const [notes,      setNotes]      = useState(event?.notes || "");
+  const [checklist,  setChecklist]  = useState<ChecklistItem[]>(event?.checklist || []);
+  const [newItemText, setNewItemText] = useState("");
   const [reminder,   setReminder]   = useState(event?.reminder || "None");
   const [repeat,       setRepeat]       = useState(event?.repeat || "Never");
   const [repeatUntil,  setRepeatUntil]  = useState(event?.repeatUntil || "");
@@ -485,11 +535,24 @@ function EventModal({ event, initialDate, categories, events, onSave, onDelete, 
       endTime:   allDay ? undefined : endTime,
       categoryId: catId,
       notes:    notes.trim() || undefined,
+      checklist: checklist.length > 0 ? checklist : undefined,
       reminder: reminder !== "None" ? reminder : undefined,
       repeat:   repeat !== "Never" ? repeat : undefined,
       repeatUntil: repeat !== "Never" && repeatUntil ? repeatUntil : undefined,
     });
     onClose();
+  };
+
+  const addChecklistItem = () => {
+    if (!newItemText.trim()) return;
+    setChecklist(prev => [...prev, { id: uid(), text: newItemText.trim(), done: false }]);
+    setNewItemText("");
+  };
+  const toggleChecklistItem = (id: string) => {
+    setChecklist(prev => prev.map(i => (i.id === id ? { ...i, done: !i.done } : i)));
+  };
+  const removeChecklistItem = (id: string) => {
+    setChecklist(prev => prev.filter(i => i.id !== id));
   };
 
   return (
@@ -693,6 +756,58 @@ function EventModal({ event, initialDate, categories, events, onSave, onDelete, 
             </div>
           </div>
 
+          {/* Checklist */}
+          <div className="py-3 border-b" style={{ borderColor: "var(--border)" }}>
+            <div className="flex items-center gap-3 mb-3">
+              <ListChecks size={17} style={{ color: "var(--muted-foreground)" }} />
+              <span className="text-sm font-medium" style={{ color: "var(--foreground)" }}>Checklist</span>
+              {checklist.length > 0 && (
+                <span className="text-xs ml-auto" style={{ color: "var(--muted-foreground)" }}>
+                  {checklist.filter(i => i.done).length}/{checklist.length}
+                </span>
+              )}
+            </div>
+            <div className="space-y-2 pl-8">
+              {checklist.map(item => (
+                <div key={item.id} className="flex items-center gap-2">
+                  <button
+                    onClick={() => toggleChecklistItem(item.id)}
+                    className="w-5 h-5 rounded-md border flex items-center justify-center flex-shrink-0 transition-all"
+                    style={{ borderColor: item.done ? PRIMARY : "var(--border)", backgroundColor: item.done ? PRIMARY : "transparent" }}
+                  >
+                    {item.done && <Check size={12} className="text-white" />}
+                  </button>
+                  <span
+                    className="flex-1 text-sm truncate"
+                    style={{
+                      color: item.done ? "var(--muted-foreground)" : "var(--foreground)",
+                      textDecoration: item.done ? "line-through" : "none",
+                    }}
+                  >
+                    {item.text}
+                  </span>
+                  <button onClick={() => removeChecklistItem(item.id)} className="p-0.5 flex-shrink-0" style={{ color: "var(--muted-foreground)" }}>
+                    <X size={13} />
+                  </button>
+                </div>
+              ))}
+              <div className="flex items-center gap-2">
+                <div className="w-5 h-5 rounded-md border flex-shrink-0" style={{ borderColor: "var(--border)" }} />
+                <input
+                  value={newItemText}
+                  onChange={e => setNewItemText(e.target.value)}
+                  onKeyDown={e => e.key === "Enter" && addChecklistItem()}
+                  placeholder="Add item..."
+                  className="flex-1 bg-transparent text-sm outline-none"
+                  style={{ color: "var(--foreground)" }}
+                />
+                <button onClick={addChecklistItem} disabled={!newItemText.trim()} className="p-0.5 flex-shrink-0 disabled:opacity-30" style={{ color: PRIMARY }}>
+                  <Plus size={15} />
+                </button>
+              </div>
+            </div>
+          </div>
+
           {/* Reminder */}
           <div className="flex items-center justify-between py-3 border-b" style={{ borderColor: "var(--border)" }}>
             <div className="flex items-center gap-3">
@@ -765,8 +880,11 @@ function EventModal({ event, initialDate, categories, events, onSave, onDelete, 
 // ─── EventDetail ──────────────────────────────────────────────────────────────
 
 function EventDetail({
-  event, categories, onEdit, onDelete, onClose,
-}: { event: CalEvent; categories: Category[]; onEdit: () => void; onDelete: (id: string) => void; onClose: () => void }) {
+  event, categories, onEdit, onDelete, onClose, onToggleChecklistItem,
+}: {
+  event: CalEvent; categories: Category[]; onEdit: () => void; onDelete: (id: string) => void; onClose: () => void;
+  onToggleChecklistItem: (itemId: string) => void;
+}) {
   const cat = categories.find(c => c.id === event.categoryId);
   const color = cat?.color || PRIMARY;
   return (
@@ -833,6 +951,40 @@ function EventDetail({
               </div>
             )}
           </div>
+
+          {event.checklist && event.checklist.length > 0 && (
+            <div className="mb-5">
+              <div className="flex items-center gap-3 mb-2">
+                <ListChecks size={15} style={{ color: "var(--muted-foreground)" }} />
+                <span className="text-sm font-semibold" style={{ color: "var(--foreground)" }}>Checklist</span>
+              </div>
+              <div className="space-y-1.5 pl-7">
+                {event.checklist.map(item => (
+                  <button
+                    key={item.id}
+                    onClick={() => onToggleChecklistItem(item.id)}
+                    className="w-full flex items-center gap-2 text-left"
+                  >
+                    <span
+                      className="w-5 h-5 rounded-md border flex items-center justify-center flex-shrink-0 transition-all"
+                      style={{ borderColor: item.done ? color : "var(--border)", backgroundColor: item.done ? color : "transparent" }}
+                    >
+                      {item.done && <Check size={12} className="text-white" />}
+                    </span>
+                    <span
+                      className="flex-1 text-sm truncate"
+                      style={{
+                        color: item.done ? "var(--muted-foreground)" : "var(--foreground)",
+                        textDecoration: item.done ? "line-through" : "none",
+                      }}
+                    >
+                      {item.text}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="flex gap-2">
             <button
@@ -910,7 +1062,7 @@ function HomeScreen({
         ) : (
           <div className="space-y-2">
             {todayEvents.map(ev => (
-              <EventRow key={ev.id} event={ev} cat={categories.find(c => c.id === ev.categoryId)} onClick={() => onEventClick(ev)} />
+              <EventRow key={ev.id} event={ev} cat={categories.find(c => c.id === ev.categoryId)} onClick={() => onEventClick(ev)} showProgress />
             ))}
           </div>
         )}
@@ -944,6 +1096,7 @@ function HomeScreen({
                     <p className="text-xs mt-0.5" style={{ color: "var(--muted-foreground)" }}>
                       {ev.allDay ? "All day" : ev.startTime ? fmtTime(ev.startTime) : ""}
                     </p>
+                    {ev.checklist && ev.checklist.length > 0 && <ChecklistProgress checklist={ev.checklist} />}
                   </div>
                   {cat && <span className="text-base flex-shrink-0">{cat.emoji}</span>}
                 </button>
@@ -1417,7 +1570,7 @@ function CalendarScreen({
             ) : (
               <div className="space-y-1.5">
                 {dayAgenda.map(ev => (
-                  <EventRow key={ev.id} event={ev} cat={categories.find(c => c.id === ev.categoryId)} onClick={() => onEventClick(ev)} compact />
+                  <EventRow key={ev.id} event={ev} cat={categories.find(c => c.id === ev.categoryId)} onClick={() => onEventClick(ev)} compact showProgress />
                 ))}
               </div>
             )}
@@ -1841,10 +1994,35 @@ function AccountModal({
   email, onClose, onSave, onLogout,
 }: { email: string; onClose: () => void; onSave: (email: string) => void; onLogout: () => void }) {
   const [value, setValue] = useState(email);
+  const [currentPw, setCurrentPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [confirmPw, setConfirmPw] = useState("");
+  const [pwError, setPwError] = useState("");
+  const [pwSuccess, setPwSuccess] = useState(false);
+  const [pwBusy, setPwBusy] = useState(false);
 
   const save = () => {
     if (!value.trim() || value.trim() === email) return;
     onSave(value.trim());
+  };
+
+  const changePassword = async () => {
+    setPwError(""); setPwSuccess(false);
+    if (newPw.length < 4) { setPwError("New password must be at least 4 characters."); return; }
+    if (newPw !== confirmPw) { setPwError("New passwords don't match."); return; }
+    setPwBusy(true);
+    const currentHash = await hashPassword(currentPw);
+    const savedHash = getSavedPasswordHash();
+    if (savedHash && currentHash !== savedHash) {
+      setPwBusy(false);
+      setPwError("Current password is incorrect.");
+      return;
+    }
+    const newHash = await hashPassword(newPw);
+    savePasswordHash(newHash);
+    setPwBusy(false);
+    setPwSuccess(true);
+    setCurrentPw(""); setNewPw(""); setConfirmPw("");
   };
 
   return (
@@ -1893,6 +2071,41 @@ function AccountModal({
                 style={{ backgroundColor: PRIMARY }}
               >
                 Save
+              </button>
+            </div>
+          </div>
+
+          <div className="mb-6">
+            <p className="text-[10px] font-bold uppercase tracking-widest px-1 mb-2" style={{ color: "var(--muted-foreground)" }}>Change Password</p>
+            <div className="space-y-2">
+              <input
+                value={currentPw} onChange={e => setCurrentPw(e.target.value)}
+                type="password" placeholder="Current password"
+                className="w-full rounded-xl px-3 py-2.5 text-sm font-medium outline-none border"
+                style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
+              />
+              <input
+                value={newPw} onChange={e => setNewPw(e.target.value)}
+                type="password" placeholder="New password"
+                className="w-full rounded-xl px-3 py-2.5 text-sm font-medium outline-none border"
+                style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
+              />
+              <input
+                value={confirmPw} onChange={e => setConfirmPw(e.target.value)}
+                onKeyDown={e => e.key === "Enter" && changePassword()}
+                type="password" placeholder="Confirm new password"
+                className="w-full rounded-xl px-3 py-2.5 text-sm font-medium outline-none border"
+                style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
+              />
+              {pwError && <p className="text-xs font-semibold" style={{ color: "#ef4444" }}>{pwError}</p>}
+              {pwSuccess && <p className="text-xs font-semibold" style={{ color: PRIMARY }}>Password updated.</p>}
+              <button
+                onClick={changePassword}
+                disabled={!currentPw || !newPw || !confirmPw || pwBusy}
+                className="w-full py-2.5 rounded-xl text-sm font-bold text-white disabled:opacity-40"
+                style={{ backgroundColor: PRIMARY }}
+              >
+                {pwBusy ? "Updating…" : "Update Password"}
               </button>
             </div>
           </div>
@@ -2045,18 +2258,65 @@ function SplashScreen({ onDone }: { onDone: () => void }) {
 // ─── Login ────────────────────────────────────────────────────────────────────
 
 function LoginScreen({ onLogin }: { onLogin: (email: string) => void }) {
-  // First visit ever → only "Sign In" (creates + saves the account).
-  // Any visit after that → only "Get Started" (quick continue with the saved account).
-  const [savedEmail] = useState(() => getSavedAccount());
-  const [showEmailForm, setShowEmailForm] = useState(false);
+  // First visit ever → only "Sign In" (create an email + password, saved locally).
+  // Any visit after that → only "Get Started", which asks for the password
+  // before it lets you in — this is what actually keeps the schedule private
+  // (just knowing the email isn't enough anymore).
+  const [savedEmail, setSavedEmail] = useState(() => getSavedAccount());
+  const [mode, setMode] = useState<"idle" | "signup" | "unlock">("idle");
   const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
 
   const isReturning = !!savedEmail;
 
-  const submitSignIn = () => {
-    if (!email.trim()) return;
+  const startSignup = () => { setError(""); setEmail(""); setPassword(""); setConfirmPassword(""); setMode("signup"); };
+  const startUnlock = () => { setError(""); setPassword(""); setMode("unlock"); };
+  const useDifferentAccount = () => {
+    clearAccount();
+    setSavedEmail(null);
+    setError(""); setEmail(""); setPassword(""); setConfirmPassword("");
+    setMode("idle");
+  };
+
+  const submitSignup = async () => {
+    if (!email.trim() || password.length < 4) { setError(password.length < 4 ? "Password must be at least 4 characters." : "Enter your email."); return; }
+    if (password !== confirmPassword) { setError("Passwords don't match."); return; }
+    setBusy(true);
+    const hash = await hashPassword(password);
     saveAccount(email.trim());
+    savePasswordHash(hash);
+    setBusy(false);
     onLogin(email.trim());
+  };
+
+  const submitUnlock = async () => {
+    if (!password) return;
+    setBusy(true);
+    const hash = await hashPassword(password);
+    const saved = getSavedPasswordHash();
+    setBusy(false);
+    if (saved && hash === saved) {
+      onLogin(savedEmail!);
+    } else {
+      setError("Incorrect password. Try again.");
+      setPassword("");
+    }
+  };
+
+  // Accounts created before password support has none stored yet — let them
+  // set one now instead of locking them out.
+  const needsPasswordSetup = mode === "unlock" && !getSavedPasswordHash();
+
+  const submitPasswordSetup = async () => {
+    if (password.length < 4) { setError("Password must be at least 4 characters."); return; }
+    if (password !== confirmPassword) { setError("Passwords don't match."); return; }
+    setBusy(true);
+    savePasswordHash(await hashPassword(password));
+    setBusy(false);
+    onLogin(savedEmail!);
   };
 
   return (
@@ -2070,49 +2330,116 @@ function LoginScreen({ onLogin }: { onLogin: (email: string) => void }) {
         <div className="text-center">
           <h1 className="text-4xl font-black tracking-tight" style={{ color: "var(--foreground)" }}>Meridian</h1>
           <p className="text-sm mt-3 leading-relaxed" style={{ color: "var(--muted-foreground)" }}>
-            {isReturning
-              ? <>Welcome back.<br />Pick up right where you left off.</>
-              : <>Stay organized, effortlessly.<br />Your schedule, beautifully managed.</>}
+            {mode === "unlock"
+              ? <>Signed in as<br /><span style={{ color: "var(--foreground)", fontWeight: 600 }}>{savedEmail}</span></>
+              : isReturning
+                ? <>Welcome back.<br />Pick up right where you left off.</>
+                : <>Stay organized, effortlessly.<br />Your schedule, beautifully managed.</>}
           </p>
         </div>
 
-        {!showEmailForm ? (
+        {mode === "idle" && (
           <div className="w-full flex flex-col gap-3 mt-2">
             {isReturning ? (
-              <button onClick={() => onLogin(savedEmail!)}
+              <button onClick={startUnlock}
                 className="w-full py-4 rounded-2xl text-white font-bold text-base transition-all hover:opacity-90 active:scale-[0.98]"
                 style={{ background: `linear-gradient(135deg, ${PRIMARY}, #7AAAFD)` }}>
                 Get Started
               </button>
             ) : (
-              <button onClick={() => setShowEmailForm(true)}
+              <button onClick={startSignup}
                 className="w-full py-4 rounded-2xl text-white font-bold text-base transition-all hover:opacity-90 active:scale-[0.98]"
                 style={{ background: `linear-gradient(135deg, ${PRIMARY}, #7AAAFD)` }}>
                 Sign In
               </button>
             )}
           </div>
-        ) : (
+        )}
+
+        {mode === "signup" && (
           <div className="w-full flex flex-col gap-3 mt-2">
             <input
-              type="email"
-              value={email}
-              onChange={e => setEmail(e.target.value)}
-              onKeyDown={e => e.key === "Enter" && submitSignIn()}
-              placeholder="you@email.com"
-              autoFocus
+              type="email" value={email} onChange={e => setEmail(e.target.value)}
+              placeholder="you@email.com" autoFocus
               className="w-full py-3.5 px-4 rounded-2xl text-sm font-medium outline-none border text-center"
               style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
             />
-            <button onClick={submitSignIn} disabled={!email.trim()}
+            <input
+              type="password" value={password} onChange={e => setPassword(e.target.value)}
+              placeholder="Create a password"
+              className="w-full py-3.5 px-4 rounded-2xl text-sm font-medium outline-none border text-center"
+              style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
+            />
+            <input
+              type="password" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)}
+              onKeyDown={e => e.key === "Enter" && submitSignup()}
+              placeholder="Confirm password"
+              className="w-full py-3.5 px-4 rounded-2xl text-sm font-medium outline-none border text-center"
+              style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
+            />
+            {error && <p className="text-xs font-semibold text-center" style={{ color: "#ef4444" }}>{error}</p>}
+            <button onClick={submitSignup} disabled={busy}
               className="w-full py-4 rounded-2xl text-white font-bold text-base transition-all hover:opacity-90 active:scale-[0.98] disabled:opacity-40"
               style={{ background: `linear-gradient(135deg, ${PRIMARY}, #7AAAFD)` }}>
-              Continue
+              {busy ? "Creating…" : "Create Account"}
             </button>
-            <button onClick={() => setShowEmailForm(false)}
-              className="text-xs font-semibold py-1" style={{ color: "var(--muted-foreground)" }}>
+            <button onClick={() => setMode("idle")} className="text-xs font-semibold py-1" style={{ color: "var(--muted-foreground)" }}>
               Back
             </button>
+          </div>
+        )}
+
+        {mode === "unlock" && needsPasswordSetup && (
+          <div className="w-full flex flex-col gap-3 mt-2">
+            <p className="text-xs text-center -mt-1" style={{ color: "var(--muted-foreground)" }}>
+              This account doesn't have a password yet — set one to keep your schedule private.
+            </p>
+            <input
+              type="password" value={password} onChange={e => setPassword(e.target.value)}
+              placeholder="Create a password" autoFocus
+              className="w-full py-3.5 px-4 rounded-2xl text-sm font-medium outline-none border text-center"
+              style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
+            />
+            <input
+              type="password" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)}
+              onKeyDown={e => e.key === "Enter" && submitPasswordSetup()}
+              placeholder="Confirm password"
+              className="w-full py-3.5 px-4 rounded-2xl text-sm font-medium outline-none border text-center"
+              style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
+            />
+            {error && <p className="text-xs font-semibold text-center" style={{ color: "#ef4444" }}>{error}</p>}
+            <button onClick={submitPasswordSetup} disabled={busy}
+              className="w-full py-4 rounded-2xl text-white font-bold text-base transition-all hover:opacity-90 active:scale-[0.98] disabled:opacity-40"
+              style={{ background: `linear-gradient(135deg, ${PRIMARY}, #7AAAFD)` }}>
+              {busy ? "Saving…" : "Set Password & Continue"}
+            </button>
+          </div>
+        )}
+
+        {mode === "unlock" && !needsPasswordSetup && (
+          <div className="w-full flex flex-col gap-3 mt-2">
+            <input
+              type="password" value={password} onChange={e => setPassword(e.target.value)}
+              onKeyDown={e => e.key === "Enter" && submitUnlock()}
+              placeholder="Password" autoFocus
+              className="w-full py-3.5 px-4 rounded-2xl text-sm font-medium outline-none border text-center"
+              style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
+            />
+            {error && <p className="text-xs font-semibold text-center" style={{ color: "#ef4444" }}>{error}</p>}
+            <button onClick={submitUnlock} disabled={!password || busy}
+              className="w-full py-4 rounded-2xl text-white font-bold text-base transition-all hover:opacity-90 active:scale-[0.98] disabled:opacity-40"
+              style={{ background: `linear-gradient(135deg, ${PRIMARY}, #7AAAFD)` }}>
+              {busy ? "Checking…" : "Unlock"}
+            </button>
+            <div className="flex items-center justify-center gap-3">
+              <button onClick={() => setMode("idle")} className="text-xs font-semibold py-1" style={{ color: "var(--muted-foreground)" }}>
+                Back
+              </button>
+              <span className="text-xs" style={{ color: "var(--border)" }}>·</span>
+              <button onClick={useDifferentAccount} className="text-xs font-semibold py-1" style={{ color: "var(--muted-foreground)" }}>
+                Use a different account
+              </button>
+            </div>
           </div>
         )}
       </div>
@@ -2161,6 +2488,15 @@ export default function App() {
   const openEventDetail = (e: CalEvent) => {
     const real = events.find(x => x.id === (e.seriesId || e.id));
     setViewEvent(real || e);
+  };
+
+  // Let a checklist item be ticked off right from the detail view, without
+  // needing to enter full edit mode. Keeps both the stored event and the
+  // currently-open detail snapshot in sync.
+  const toggleChecklistItem = (eventId: string, itemId: string) => {
+    const flip = (list?: ChecklistItem[]) => list?.map(i => (i.id === itemId ? { ...i, done: !i.done } : i));
+    setEvents(prev => prev.map(e => (e.id === eventId ? { ...e, checklist: flip(e.checklist) } : e)));
+    setViewEvent(prev => (prev && prev.id === eventId ? { ...prev, checklist: flip(prev.checklist) } : prev));
   };
 
   // Drag-and-drop rescheduling from the calendar views. Preserves a multi-day
@@ -2292,15 +2628,6 @@ export default function App() {
             )}
           </div>
 
-          {/* FAB (mobile) */}
-          <button
-            onClick={() => openAdd()}
-            className="lg:hidden fixed right-5 bottom-24 z-40 w-14 h-14 rounded-full text-white flex items-center justify-center transition-all active:scale-95"
-            style={{ background: `linear-gradient(135deg, ${PRIMARY}, #7AAAFD)`, boxShadow: `0 6px 24px ${PRIMARY}60` }}
-          >
-            <Plus size={24} />
-          </button>
-
           {/* Bottom Nav (mobile) */}
           <nav
             className="lg:hidden flex items-center justify-around border-t flex-shrink-0"
@@ -2340,6 +2667,7 @@ export default function App() {
             onEdit={() => openEdit(viewEvent)}
             onDelete={deleteEvent}
             onClose={() => setViewEvent(null)}
+            onToggleChecklistItem={itemId => toggleChecklistItem(viewEvent.id, itemId)}
           />
         )}
       </div>
