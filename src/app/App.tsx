@@ -1659,6 +1659,16 @@ function CategoriesScreen({
 
   const [dragId, setDragId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+  // Which parent categories are collapsed (children hidden) — expanded by default
+  // so nothing looks hidden the first time someone opens this screen.
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const toggleCollapse = (id: string) => {
+    setCollapsed(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
 
   const counts = useMemo(() => {
     const c: Record<string, number> = {};
@@ -1667,14 +1677,11 @@ function CategoriesScreen({
   }, [events]);
 
   // Two-level tree only (parent → child, no grandchildren) — simple and cycle-free.
-  const tree = useMemo(() => {
+  // Grouped (rather than a flat indented list) so it's visually obvious which
+  // categories belong under which parent.
+  const groups = useMemo(() => {
     const topLevel = categories.filter(c => !c.parentId);
-    const rows: { cat: Category; child: boolean }[] = [];
-    topLevel.forEach(cat => {
-      rows.push({ cat, child: false });
-      categories.filter(c => c.parentId === cat.id).forEach(kid => rows.push({ cat: kid, child: true }));
-    });
-    return rows;
+    return topLevel.map(cat => ({ cat, children: categories.filter(c => c.parentId === cat.id) }));
   }, [categories]);
 
   const topLevelOptions = categories.filter(c => !c.parentId);
@@ -1874,69 +1881,150 @@ function CategoriesScreen({
         </div>
       )}
 
-      <div className="space-y-2">
-        {tree.map(({ cat, child }) => {
+      <div className="space-y-3">
+        {groups.map(({ cat, children }) => {
           const selected = mergeSelection.includes(cat.id);
           const isDragOver = dragOverId === cat.id;
+          const isCollapsed = collapsed.has(cat.id);
           return (
             <div
               key={cat.id}
-              draggable={!mergeMode}
-              onDragStart={() => setDragId(cat.id)}
-              onDragOver={e => { e.preventDefault(); if (dragOverId !== cat.id) setDragOverId(cat.id); }}
-              onDragLeave={() => setDragOverId(prev => (prev === cat.id ? null : prev))}
-              onDrop={() => handleDrop(cat.id)}
-              onDragEnd={() => { setDragId(null); setDragOverId(null); }}
-              onClick={() => mergeMode && toggleMergeSelect(cat.id)}
-              className="flex items-center gap-3 px-4 py-3 rounded-2xl border transition-all"
-              style={{
-                backgroundColor: "var(--card)",
-                borderColor: isDragOver ? PRIMARY : "var(--border)",
-                marginLeft: child ? 28 : 0,
-                cursor: mergeMode ? "pointer" : "default",
-                outline: selected ? `1.5px solid ${PRIMARY}` : "none",
-              }}
+              className="rounded-2xl border overflow-hidden transition-all"
+              style={{ backgroundColor: "var(--card)", borderColor: isDragOver ? PRIMARY : "var(--border)" }}
             >
-              {!mergeMode ? (
-                <span className="cursor-grab active:cursor-grabbing flex-shrink-0" style={{ color: "var(--muted-foreground)" }}>
-                  <GripVertical size={15} />
-                </span>
-              ) : (
-                <div
-                  className="w-5 h-5 rounded-full flex items-center justify-center flex-shrink-0"
-                  style={{ backgroundColor: selected ? PRIMARY : "var(--muted)" }}
-                >
-                  {selected && <Check size={12} className="text-white" />}
+              {/* Parent row */}
+              <div
+                draggable={!mergeMode}
+                onDragStart={() => setDragId(cat.id)}
+                onDragOver={e => { e.preventDefault(); if (dragOverId !== cat.id) setDragOverId(cat.id); }}
+                onDragLeave={() => setDragOverId(prev => (prev === cat.id ? null : prev))}
+                onDrop={() => handleDrop(cat.id)}
+                onDragEnd={() => { setDragId(null); setDragOverId(null); }}
+                onClick={() => mergeMode && toggleMergeSelect(cat.id)}
+                className="flex items-center gap-3 px-4 py-3 transition-all"
+                style={{ cursor: mergeMode ? "pointer" : "default", outline: selected ? `1.5px solid ${PRIMARY}` : "none" }}
+              >
+                {!mergeMode ? (
+                  <span className="cursor-grab active:cursor-grabbing flex-shrink-0" style={{ color: "var(--muted-foreground)" }}>
+                    <GripVertical size={15} />
+                  </span>
+                ) : (
+                  <div
+                    className="w-5 h-5 rounded-full flex items-center justify-center flex-shrink-0"
+                    style={{ backgroundColor: selected ? PRIMARY : "var(--muted)" }}
+                  >
+                    {selected && <Check size={12} className="text-white" />}
+                  </div>
+                )}
+                <div className="w-10 h-10 rounded-2xl flex items-center justify-center text-lg flex-shrink-0" style={{ backgroundColor: cat.color + "20" }}>
+                  {cat.emoji}
                 </div>
-              )}
-              <div className="w-10 h-10 rounded-2xl flex items-center justify-center text-lg flex-shrink-0" style={{ backgroundColor: cat.color + "20" }}>
-                {cat.emoji}
-              </div>
-              <div className="flex-1 min-w-0">
-                <p className="font-bold text-sm truncate" style={{ color: "var(--foreground)" }}>{cat.name}</p>
-                <p className="text-xs" style={{ color: "var(--muted-foreground)" }}>{counts[cat.id] || 0} events</p>
-              </div>
-              <div className="w-3 h-3 rounded-full flex-shrink-0" style={{ backgroundColor: cat.color }} />
-              {!mergeMode && (
-                <>
-                  <button onClick={e => { e.stopPropagation(); openEdit(cat); }}
-                    className="p-2 rounded-full transition-all flex-shrink-0"
+                <div className="flex-1 min-w-0">
+                  <p className="font-bold text-sm truncate" style={{ color: "var(--foreground)" }}>{cat.name}</p>
+                  <p className="text-xs" style={{ color: "var(--muted-foreground)" }}>
+                    {counts[cat.id] || 0} events
+                    {children.length > 0 ? ` · ${children.length} subcategor${children.length > 1 ? "ies" : "y"}` : ""}
+                  </p>
+                </div>
+                <div className="w-3 h-3 rounded-full flex-shrink-0" style={{ backgroundColor: cat.color }} />
+                {!mergeMode && (
+                  <>
+                    <button onClick={e => { e.stopPropagation(); openEdit(cat); }}
+                      className="p-2 rounded-full transition-all flex-shrink-0"
+                      style={{ color: "var(--muted-foreground)" }}
+                      onMouseEnter={e => { e.currentTarget.style.color = PRIMARY; e.currentTarget.style.backgroundColor = "var(--muted)"; }}
+                      onMouseLeave={e => { e.currentTarget.style.color = "var(--muted-foreground)"; e.currentTarget.style.backgroundColor = "transparent"; }}
+                    >
+                      <Edit2 size={14} />
+                    </button>
+                    <button onClick={e => { e.stopPropagation(); removeCategory(cat.id); }}
+                      className="p-2 rounded-full transition-all flex-shrink-0"
+                      style={{ color: "var(--muted-foreground)" }}
+                      onMouseEnter={e => { e.currentTarget.style.color = "#ef4444"; e.currentTarget.style.backgroundColor = "#fef2f2"; }}
+                      onMouseLeave={e => { e.currentTarget.style.color = "var(--muted-foreground)"; e.currentTarget.style.backgroundColor = "transparent"; }}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </>
+                )}
+                {children.length > 0 && (
+                  <button
+                    onClick={e => { e.stopPropagation(); toggleCollapse(cat.id); }}
+                    className="p-1.5 rounded-full flex-shrink-0 transition-all"
                     style={{ color: "var(--muted-foreground)" }}
-                    onMouseEnter={e => { e.currentTarget.style.color = PRIMARY; e.currentTarget.style.backgroundColor = "var(--muted)"; }}
-                    onMouseLeave={e => { e.currentTarget.style.color = "var(--muted-foreground)"; e.currentTarget.style.backgroundColor = "transparent"; }}
+                    onMouseEnter={e => { e.currentTarget.style.backgroundColor = "var(--muted)"; }}
+                    onMouseLeave={e => { e.currentTarget.style.backgroundColor = "transparent"; }}
                   >
-                    <Edit2 size={14} />
+                    <ChevronDown size={16} style={{ transform: isCollapsed ? "rotate(-90deg)" : "none", transition: "transform 150ms" }} />
                   </button>
-                  <button onClick={e => { e.stopPropagation(); removeCategory(cat.id); }}
-                    className="p-2 rounded-full transition-all flex-shrink-0"
-                    style={{ color: "var(--muted-foreground)" }}
-                    onMouseEnter={e => { e.currentTarget.style.color = "#ef4444"; e.currentTarget.style.backgroundColor = "#fef2f2"; }}
-                    onMouseLeave={e => { e.currentTarget.style.color = "var(--muted-foreground)"; e.currentTarget.style.backgroundColor = "transparent"; }}
+                )}
+              </div>
+
+              {/* Child rows — grouped visually under the same card, separated by a divider */}
+              {children.length > 0 && !isCollapsed && children.map(kid => {
+                const kidSelected = mergeSelection.includes(kid.id);
+                const kidDragOver = dragOverId === kid.id;
+                return (
+                  <div
+                    key={kid.id}
+                    draggable={!mergeMode}
+                    onDragStart={() => setDragId(kid.id)}
+                    onDragOver={e => { e.preventDefault(); if (dragOverId !== kid.id) setDragOverId(kid.id); }}
+                    onDragLeave={() => setDragOverId(prev => (prev === kid.id ? null : prev))}
+                    onDrop={() => handleDrop(kid.id)}
+                    onDragEnd={() => { setDragId(null); setDragOverId(null); }}
+                    onClick={() => mergeMode && toggleMergeSelect(kid.id)}
+                    className="flex items-center gap-3 pl-9 pr-4 py-2.5 border-t transition-all"
+                    style={{
+                      backgroundColor: "var(--muted)",
+                      borderColor: kidDragOver ? PRIMARY : "var(--border)",
+                      cursor: mergeMode ? "pointer" : "default",
+                      outline: kidSelected ? `1.5px solid ${PRIMARY}` : "none",
+                    }}
                   >
-                    <Trash2 size={14} />
-                  </button>
-                </>
-              )}
+                    {!mergeMode ? (
+                      <span className="cursor-grab active:cursor-grabbing flex-shrink-0" style={{ color: "var(--muted-foreground)" }}>
+                        <GripVertical size={13} />
+                      </span>
+                    ) : (
+                      <div
+                        className="w-4 h-4 rounded-full flex items-center justify-center flex-shrink-0"
+                        style={{ backgroundColor: kidSelected ? PRIMARY : "var(--card)" }}
+                      >
+                        {kidSelected && <Check size={10} className="text-white" />}
+                      </div>
+                    )}
+                    <div className="w-8 h-8 rounded-xl flex items-center justify-center text-sm flex-shrink-0" style={{ backgroundColor: kid.color + "25" }}>
+                      {kid.emoji}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <p className="font-semibold text-sm truncate" style={{ color: "var(--foreground)" }}>{kid.name}</p>
+                      <p className="text-xs" style={{ color: "var(--muted-foreground)" }}>{counts[kid.id] || 0} events</p>
+                    </div>
+                    <div className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ backgroundColor: kid.color }} />
+                    {!mergeMode && (
+                      <>
+                        <button onClick={e => { e.stopPropagation(); openEdit(kid); }}
+                          className="p-2 rounded-full transition-all flex-shrink-0"
+                          style={{ color: "var(--muted-foreground)" }}
+                          onMouseEnter={e => { e.currentTarget.style.color = PRIMARY; e.currentTarget.style.backgroundColor = "var(--card)"; }}
+                          onMouseLeave={e => { e.currentTarget.style.color = "var(--muted-foreground)"; e.currentTarget.style.backgroundColor = "transparent"; }}
+                        >
+                          <Edit2 size={13} />
+                        </button>
+                        <button onClick={e => { e.stopPropagation(); removeCategory(kid.id); }}
+                          className="p-2 rounded-full transition-all flex-shrink-0"
+                          style={{ color: "var(--muted-foreground)" }}
+                          onMouseEnter={e => { e.currentTarget.style.color = "#ef4444"; e.currentTarget.style.backgroundColor = "#fef2f2"; }}
+                          onMouseLeave={e => { e.currentTarget.style.color = "var(--muted-foreground)"; e.currentTarget.style.backgroundColor = "transparent"; }}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           );
         })}
