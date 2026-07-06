@@ -2208,8 +2208,14 @@ function SettingsScreen({
 
 // ─── Splash ───────────────────────────────────────────────────────────────────
 
-function SplashScreen({ onDone }: { onDone: () => void }) {
-  useEffect(() => { const t = setTimeout(onDone, 2000); return () => clearTimeout(t); }, []);
+function SplashScreen({ onDone, ready }: { onDone: () => void; ready: boolean }) {
+  // Wait for both a minimum splash duration (so it doesn't just flicker) and
+  // for the Supabase session check to finish — otherwise a signed-in user on
+  // a slow connection could get bounced to the login screen for a moment
+  // before being sent right back to the app.
+  const [minTimeDone, setMinTimeDone] = useState(false);
+  useEffect(() => { const t = setTimeout(() => setMinTimeDone(true), 1200); return () => clearTimeout(t); }, []);
+  useEffect(() => { if (minTimeDone && ready) onDone(); }, [minTimeDone, ready]);
   return (
     <div className="h-full flex flex-col items-center justify-center gap-6" style={{ backgroundColor: "var(--background)" }}>
       <motion.div
@@ -2399,16 +2405,21 @@ export default function App() {
   };
 
   // Restore an existing Supabase session on load (so reopening the installed
-  // PWA doesn't ask you to sign in again on the same device).
+  // PWA doesn't ask you to sign in again on the same device — Supabase keeps
+  // the session in localStorage and it stays valid until you actually log out).
+  const [sessionChecked, setSessionChecked] = useState(false);
+  const [hasSession, setHasSession] = useState(false);
   useEffect(() => {
-    if (!supabaseConfigured) return;
+    if (!supabaseConfigured) { setSessionChecked(true); return; }
     supabase.auth.getSession().then(({ data }) => {
       const session = data.session;
       if (session?.user) {
         setAccountEmail(session.user.email || "");
         setUserId(session.user.id);
         loadCloudData(session.user.id);
+        setHasSession(true);
       }
+      setSessionChecked(true);
     });
   }, []);
 
@@ -2518,7 +2529,7 @@ export default function App() {
     return (
       <div className={dark ? "dark" : ""}>
         <div className="h-dvh" style={{ fontFamily: "'Plus Jakarta Sans', sans-serif" }}>
-          <SplashScreen onDone={() => setAppScreen("login")} />
+          <SplashScreen ready={sessionChecked} onDone={() => setAppScreen(hasSession ? "app" : "login")} />
         </div>
       </div>
     );
