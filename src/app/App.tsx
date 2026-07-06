@@ -48,6 +48,11 @@ interface CalEvent {
   repeatUntil?: string; // last date the recurrence is allowed to land on; unset = repeats indefinitely
   seriesId?: string;    // set only on a *generated* recurrence occurrence — points back to the real stored event's id
   checklist?: ChecklistItem[];
+  // Per-occurrence checklist completion for recurring events, keyed by that
+  // occurrence's date (yyyy-MM-dd) then by checklist item id. Without this,
+  // every occurrence would share one checklist state — checking something off
+  // this week would also check it off for every other week.
+  checklistDone?: Record<string, Record<string, boolean>>;
 }
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -200,6 +205,37 @@ function firstOccurrenceOnOrAfter(base: Date, rangeStart: Date, repeat: string):
   }
 }
 
+// Computes the checklist as it should appear for one specific occurrence date
+// of a recurring event. `checklistDone` (keyed by occurrence date, then item
+// id) is the source of truth once an occurrence has been touched; before
+// that, the anchor occurrence (the event's own stored date) falls back to
+// whatever was saved directly on the template — every other occurrence
+// starts fresh/unchecked instead of inheriting anyone else's progress.
+function checklistForOccurrence(ev: CalEvent, occurrenceDate: string, isAnchor: boolean): ChecklistItem[] | undefined {
+  if (!ev.checklist) return undefined;
+  const overrides = ev.checklistDone?.[occurrenceDate];
+  return ev.checklist.map(item => ({
+    ...item,
+    done: overrides ? (overrides[item.id] ?? false) : (isAnchor ? item.done : false),
+  }));
+}
+
+// Builds the object EventDetail should actually render for a clicked
+// occurrence — correct date/end date and correct per-occurrence checklist —
+// without touching the real stored event (which keeps its own anchor date so
+// editing/deleting still applies to the whole series, not just one occurrence).
+function occurrenceDisplayEvent(ev: CalEvent, occurrenceDate: string): CalEvent {
+  if (!ev.repeat || ev.repeat === "Never") return ev;
+  const isAnchor = occurrenceDate === ev.date;
+  const durationDays = ev.endDate ? differenceInCalendarDays(parseISO(ev.endDate), parseISO(ev.date)) : 0;
+  return {
+    ...ev,
+    date: occurrenceDate,
+    endDate: durationDays > 0 ? format(addDays(parseISO(occurrenceDate), durationDays), "yyyy-MM-dd") : undefined,
+    checklist: checklistForOccurrence(ev, occurrenceDate, isAnchor),
+  };
+}
+
 function expandEvents(events: CalEvent[], rangeStart: Date, rangeEnd: Date): CalEvent[] {
   const out: CalEvent[] = [];
   for (const ev of events) {
@@ -217,17 +253,16 @@ function expandEvents(events: CalEvent[], rangeStart: Date, rangeEnd: Date): Cal
     while (!isAfter(cursor, genEnd) && guard < 400) {
       const occEnd = durationDays > 0 ? addDays(cursor, durationDays) : cursor;
       if (!isBefore(occEnd, rangeStart) && !isAfter(cursor, rangeEnd)) {
-        out.push(
-          isSameDay(cursor, base)
-            ? ev
-            : {
-                ...ev,
-                id: `${ev.id}::${format(cursor, "yyyy-MM-dd")}`,
-                seriesId: ev.id,
-                date: format(cursor, "yyyy-MM-dd"),
-                endDate: durationDays > 0 ? format(occEnd, "yyyy-MM-dd") : undefined,
-              }
-        );
+        const dateStr = format(cursor, "yyyy-MM-dd");
+        const isAnchor = isSameDay(cursor, base);
+        out.push({
+          ...ev,
+          id: isAnchor ? ev.id : `${ev.id}::${dateStr}`,
+          seriesId: isAnchor ? undefined : ev.id,
+          date: dateStr,
+          endDate: durationDays > 0 ? format(occEnd, "yyyy-MM-dd") : undefined,
+          checklist: checklistForOccurrence(ev, dateStr, isAnchor),
+        });
       }
       switch (ev.repeat) {
         case "Daily":   cursor = addDays(cursor, 1); break;
@@ -2542,26 +2577,51 @@ export default function App() {
     setEvents(prev => editEvent ? prev.map(x => x.id === e.id ? e : x) : [...prev, e]);
     setEditEvent(null);
   };
-  const deleteEvent = (id: string) => { setEvents(prev => prev.filter(e => e.id !== id)); setViewEvent(null); };
+  const deleteEvent = (id: string) => { setEvents(prev => prev.filter(e => e.id !== id)); setViewEvent(null); setViewOccurrenceDate(null); };
   const openAdd = (d?: Date) => { setEditEvent(null); setModalDate(d || selectedDate); setShowModal(true); };
-  const openEdit = (e: CalEvent) => { setEditEvent(e); setViewEvent(null); setShowModal(true); };
+  const openEdit = (e: CalEvent) => { setEditEvent(e); setViewEvent(null); setViewOccurrenceDate(null); setShowModal(true); };
 
   // Calendar views render generated recurrence occurrences (see expandEvents),
   // which carry a synthetic id + seriesId rather than the real stored event's
   // id. Always resolve back to the real event before viewing/editing/deleting,
   // since only the series as a whole can be edited (not a single occurrence).
+  // The occurrence's own date is remembered separately (viewOccurrenceDate) so
+  // the checklist toggle below knows exactly which week's checklist to update.
+  const [viewOccurrenceDate, setViewOccurrenceDate] = useState<string | null>(null);
   const openEventDetail = (e: CalEvent) => {
     const real = events.find(x => x.id === (e.seriesId || e.id));
     setViewEvent(real || e);
+    setViewOccurrenceDate(e.date);
   };
 
+  // What EventDetail actually renders — same underlying event, but with the
+  // clicked occurrence's own date and its own (not shared) checklist state.
+  const displayEvent = viewEvent && viewOccurrenceDate ? occurrenceDisplayEvent(viewEvent, viewOccurrenceDate) : viewEvent;
+
   // Let a checklist item be ticked off right from the detail view, without
-  // needing to enter full edit mode. Keeps both the stored event and the
-  // currently-open detail snapshot in sync.
-  const toggleChecklistItem = (eventId: string, itemId: string) => {
-    const flip = (list?: ChecklistItem[]) => list?.map(i => (i.id === itemId ? { ...i, done: !i.done } : i));
-    setEvents(prev => prev.map(e => (e.id === eventId ? { ...e, checklist: flip(e.checklist) } : e)));
-    setViewEvent(prev => (prev && prev.id === eventId ? { ...prev, checklist: flip(prev.checklist) } : prev));
+  // needing to enter full edit mode. For a recurring event this only affects
+  // the specific occurrence being viewed (via checklistDone), not every other
+  // occurrence in the series — that was the bug: checking something off for
+  // this week was silently checking it off for every future/past week too.
+  const toggleChecklistItem = (eventId: string, itemId: string, occurrenceDate: string) => {
+    const applyToggle = (e: CalEvent): CalEvent => {
+      if (!e.repeat || e.repeat === "Never") {
+        const flip = (list?: ChecklistItem[]) => list?.map(i => (i.id === itemId ? { ...i, done: !i.done } : i));
+        return { ...e, checklist: flip(e.checklist) };
+      }
+      const isAnchor = occurrenceDate === e.date;
+      const already = e.checklistDone?.[occurrenceDate]?.[itemId]
+        ?? (isAnchor ? (e.checklist?.find(i => i.id === itemId)?.done ?? false) : false);
+      return {
+        ...e,
+        checklistDone: {
+          ...e.checklistDone,
+          [occurrenceDate]: { ...(e.checklistDone?.[occurrenceDate] || {}), [itemId]: !already },
+        },
+      };
+    };
+    setEvents(prev => prev.map(e => (e.id === eventId ? applyToggle(e) : e)));
+    setViewEvent(prev => (prev && prev.id === eventId ? applyToggle(prev) : prev));
   };
 
   // Drag-and-drop rescheduling from the calendar views. Preserves a multi-day
@@ -2738,14 +2798,14 @@ export default function App() {
           />
         )}
 
-        {viewEvent && !showModal && (
+        {viewEvent && displayEvent && !showModal && (
           <EventDetail
-            event={viewEvent}
+            event={displayEvent}
             categories={categories}
             onEdit={() => openEdit(viewEvent)}
             onDelete={deleteEvent}
-            onClose={() => setViewEvent(null)}
-            onToggleChecklistItem={itemId => toggleChecklistItem(viewEvent.id, itemId)}
+            onClose={() => { setViewEvent(null); setViewOccurrenceDate(null); }}
+            onToggleChecklistItem={itemId => toggleChecklistItem(viewEvent.id, itemId, viewOccurrenceDate || viewEvent.date)}
           />
         )}
       </div>
