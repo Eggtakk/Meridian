@@ -11,6 +11,7 @@ import {
   addWeeks, subWeeks, addDays, subDays, addYears, isToday, isBefore, isAfter,
   parseISO, differenceInCalendarDays
 } from "date-fns";
+import { supabase, supabaseConfigured } from "../lib/supabase";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -102,43 +103,15 @@ const INIT_EVENTS: CalEvent[] = [
 
 const uid = () => Math.random().toString(36).slice(2, 11);
 
-// Local-only "account" — just enough to remember the person's email between
-// visits so the login screen can tell a first-time visit from a returning one.
-const ACCOUNT_KEY = "meridian_account_email";
-const PASSWORD_HASH_KEY = "meridian_account_password_hash";
-const getSavedAccount = (): string | null => {
-  try { return localStorage.getItem(ACCOUNT_KEY); } catch { return null; }
-};
-const saveAccount = (email: string) => {
-  try { localStorage.setItem(ACCOUNT_KEY, email); } catch {}
-};
-const clearAccount = () => {
-  try {
-    localStorage.removeItem(ACCOUNT_KEY);
-    localStorage.removeItem(PASSWORD_HASH_KEY);
-  } catch {}
-};
+// Real authentication now lives in Supabase (email + password, hashed and
+// verified server-side — not just a local device lock like before). Signing
+// in on any device with the same account restores the same account_id, which
+// is what lets the cloud sync below find the right data.
 
-// Passwords are hashed (SHA-256) before they ever touch localStorage — this is
-// a device-lock for a personal, no-backend app, not real server-side auth, but
-// it does stop someone from opening the app on this device with just your
-// email. Nothing is ever stored or sent in plain text.
-async function hashPassword(pw: string): Promise<string> {
-  const bytes = new TextEncoder().encode(pw);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, "0")).join("");
-}
-const getSavedPasswordHash = (): string | null => {
-  try { return localStorage.getItem(PASSWORD_HASH_KEY); } catch { return null; }
-};
-const savePasswordHash = (hash: string) => {
-  try { localStorage.setItem(PASSWORD_HASH_KEY, hash); } catch {}
-};
-
-// Generic localStorage persistence for the app's actual data (events, categories,
-// preferences) — this is what was missing before: only the account email was
-// saved, so schedules/categories/settings reset every time the app reloaded,
-// even when signing back in with the same account.
+// Local cache of the signed-in account's data — used for an instant paint on
+// load and as an offline fallback when there's no network. The Supabase
+// `user_data` table (keyed by account id) is the real source of truth once
+// signed in; see the sync effect in App() further down.
 const EVENTS_KEY = "meridian_events";
 const CATEGORIES_KEY = "meridian_categories";
 const DARK_MODE_KEY = "meridian_dark_mode";
@@ -2008,19 +1981,21 @@ function AccountModal({
 
   const changePassword = async () => {
     setPwError(""); setPwSuccess(false);
-    if (newPw.length < 4) { setPwError("New password must be at least 4 characters."); return; }
+    if (newPw.length < 6) { setPwError("New password must be at least 6 characters."); return; }
     if (newPw !== confirmPw) { setPwError("New passwords don't match."); return; }
     setPwBusy(true);
-    const currentHash = await hashPassword(currentPw);
-    const savedHash = getSavedPasswordHash();
-    if (savedHash && currentHash !== savedHash) {
+    // Re-verify the current password against Supabase before allowing the
+    // change (the session itself is already authenticated, but this stops
+    // someone at an unlocked device from silently taking over the account).
+    const { error: reauthError } = await supabase.auth.signInWithPassword({ email, password: currentPw });
+    if (reauthError) {
       setPwBusy(false);
       setPwError("Current password is incorrect.");
       return;
     }
-    const newHash = await hashPassword(newPw);
-    savePasswordHash(newHash);
+    const { error } = await supabase.auth.updateUser({ password: newPw });
     setPwBusy(false);
+    if (error) { setPwError(error.message); return; }
     setPwSuccess(true);
     setCurrentPw(""); setNewPw(""); setConfirmPw("");
   };
@@ -2124,15 +2099,13 @@ function AccountModal({
 }
 
 function SettingsScreen({
-  darkMode, onToggleDark, accountEmail, onChangeEmail, onLogout,
+  darkMode, onToggleDark, accountEmail, onChangeEmail, onLogout, notifs, onToggleNotifs,
 }: {
   darkMode: boolean; onToggleDark: () => void;
   accountEmail: string; onChangeEmail: (email: string) => void; onLogout: () => void;
+  notifs: boolean; onToggleNotifs: () => void;
 }) {
-  const [notifs, setNotifs] = useState<boolean>(() => loadJSON(NOTIFS_KEY, true));
   const [showAccount, setShowAccount] = useState(false);
-
-  useEffect(() => { saveJSON(NOTIFS_KEY, notifs); }, [notifs]);
 
   return (
     <div className="flex flex-col gap-6 px-4 pt-8 pb-28 w-full max-w-xl mx-auto">
@@ -2166,7 +2139,7 @@ function SettingsScreen({
             {
               icon: <Bell size={16} />,
               label: "Event Reminders",
-              right: <Toggle on={notifs} onToggle={() => setNotifs(v => !v)} />,
+              right: <Toggle on={notifs} onToggle={onToggleNotifs} />,
             },
           ],
         },
@@ -2257,66 +2230,46 @@ function SplashScreen({ onDone }: { onDone: () => void }) {
 
 // ─── Login ────────────────────────────────────────────────────────────────────
 
-function LoginScreen({ onLogin }: { onLogin: (email: string) => void }) {
-  // First visit ever → only "Sign In" (create an email + password, saved locally).
-  // Any visit after that → only "Get Started", which asks for the password
-  // before it lets you in — this is what actually keeps the schedule private
-  // (just knowing the email isn't enough anymore).
-  const [savedEmail, setSavedEmail] = useState(() => getSavedAccount());
-  const [mode, setMode] = useState<"idle" | "signup" | "unlock">("idle");
+function LoginScreen({ onLogin }: { onLogin: (email: string, userId: string) => void }) {
+  // Real accounts now, backed by Supabase Auth — the same email + password
+  // works from any device/browser, which is what makes cross-device sync
+  // possible (previously this was just a local device lock).
+  const [mode, setMode] = useState<"signin" | "signup">("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState("");
+  const [info, setInfo] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const isReturning = !!savedEmail;
-
-  const startSignup = () => { setError(""); setEmail(""); setPassword(""); setConfirmPassword(""); setMode("signup"); };
-  const startUnlock = () => { setError(""); setPassword(""); setMode("unlock"); };
-  const useDifferentAccount = () => {
-    clearAccount();
-    setSavedEmail(null);
-    setError(""); setEmail(""); setPassword(""); setConfirmPassword("");
-    setMode("idle");
+  const switchMode = (m: "signin" | "signup") => {
+    setMode(m); setError(""); setInfo(""); setPassword(""); setConfirmPassword("");
   };
 
-  const submitSignup = async () => {
-    if (!email.trim() || password.length < 4) { setError(password.length < 4 ? "Password must be at least 4 characters." : "Enter your email."); return; }
+  const submitSignIn = async () => {
+    if (!email.trim() || !password) { setError("Enter your email and password."); return; }
+    setError(""); setBusy(true);
+    const { data, error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+    setBusy(false);
+    if (error) { setError(error.message === "Invalid login credentials" ? "Incorrect email or password." : error.message); return; }
+    if (data.user) onLogin(data.user.email || email.trim(), data.user.id);
+  };
+
+  const submitSignUp = async () => {
+    if (!email.trim() || password.length < 6) { setError(password.length < 6 ? "Password must be at least 6 characters." : "Enter your email."); return; }
     if (password !== confirmPassword) { setError("Passwords don't match."); return; }
-    setBusy(true);
-    const hash = await hashPassword(password);
-    saveAccount(email.trim());
-    savePasswordHash(hash);
+    setError(""); setBusy(true);
+    const { data, error } = await supabase.auth.signUp({ email: email.trim(), password });
     setBusy(false);
-    onLogin(email.trim());
-  };
-
-  const submitUnlock = async () => {
-    if (!password) return;
-    setBusy(true);
-    const hash = await hashPassword(password);
-    const saved = getSavedPasswordHash();
-    setBusy(false);
-    if (saved && hash === saved) {
-      onLogin(savedEmail!);
+    if (error) { setError(error.message); return; }
+    if (data.session && data.user) {
+      // Email confirmation is off for this project — signed in immediately.
+      onLogin(data.user.email || email.trim(), data.user.id);
     } else {
-      setError("Incorrect password. Try again.");
-      setPassword("");
+      // Email confirmation is on — they need to click the link before a session exists.
+      setInfo("Account created! Check your email to confirm, then sign in.");
+      setMode("signin");
     }
-  };
-
-  // Accounts created before password support has none stored yet — let them
-  // set one now instead of locking them out.
-  const needsPasswordSetup = mode === "unlock" && !getSavedPasswordHash();
-
-  const submitPasswordSetup = async () => {
-    if (password.length < 4) { setError("Password must be at least 4 characters."); return; }
-    if (password !== confirmPassword) { setError("Passwords don't match."); return; }
-    setBusy(true);
-    savePasswordHash(await hashPassword(password));
-    setBusy(false);
-    onLogin(savedEmail!);
   };
 
   return (
@@ -2330,118 +2283,56 @@ function LoginScreen({ onLogin }: { onLogin: (email: string) => void }) {
         <div className="text-center">
           <h1 className="text-4xl font-black tracking-tight" style={{ color: "var(--foreground)" }}>Meridian</h1>
           <p className="text-sm mt-3 leading-relaxed" style={{ color: "var(--muted-foreground)" }}>
-            {mode === "unlock"
-              ? <>Signed in as<br /><span style={{ color: "var(--foreground)", fontWeight: 600 }}>{savedEmail}</span></>
-              : isReturning
-                ? <>Welcome back.<br />Pick up right where you left off.</>
-                : <>Stay organized, effortlessly.<br />Your schedule, beautifully managed.</>}
+            {mode === "signup"
+              ? <>Create an account to sync<br />your schedule across devices.</>
+              : <>Stay organized, effortlessly.<br />Your schedule, beautifully managed.</>}
           </p>
         </div>
 
-        {mode === "idle" && (
-          <div className="w-full flex flex-col gap-3 mt-2">
-            {isReturning ? (
-              <button onClick={startUnlock}
-                className="w-full py-4 rounded-2xl text-white font-bold text-base transition-all hover:opacity-90 active:scale-[0.98]"
-                style={{ background: `linear-gradient(135deg, ${PRIMARY}, #7AAAFD)` }}>
-                Get Started
-              </button>
-            ) : (
-              <button onClick={startSignup}
-                className="w-full py-4 rounded-2xl text-white font-bold text-base transition-all hover:opacity-90 active:scale-[0.98]"
-                style={{ background: `linear-gradient(135deg, ${PRIMARY}, #7AAAFD)` }}>
-                Sign In
-              </button>
-            )}
-          </div>
+        {!supabaseConfigured && (
+          <p className="text-xs text-center leading-relaxed rounded-xl px-3 py-2" style={{ color: "#ef4444", backgroundColor: "#fef2f2" }}>
+            Cloud sync isn't configured yet — sign-in will fail until VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY are set.
+          </p>
         )}
 
-        {mode === "signup" && (
-          <div className="w-full flex flex-col gap-3 mt-2">
-            <input
-              type="email" value={email} onChange={e => setEmail(e.target.value)}
-              placeholder="you@email.com" autoFocus
-              className="w-full py-3.5 px-4 rounded-2xl text-sm font-medium outline-none border text-center"
-              style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
-            />
-            <input
-              type="password" value={password} onChange={e => setPassword(e.target.value)}
-              placeholder="Create a password"
-              className="w-full py-3.5 px-4 rounded-2xl text-sm font-medium outline-none border text-center"
-              style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
-            />
+        <div className="w-full flex flex-col gap-3 mt-2">
+          <input
+            type="email" value={email} onChange={e => setEmail(e.target.value)}
+            placeholder="you@email.com" autoFocus
+            className="w-full py-3.5 px-4 rounded-2xl text-sm font-medium outline-none border text-center"
+            style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
+          />
+          <input
+            type="password" value={password} onChange={e => setPassword(e.target.value)}
+            onKeyDown={e => e.key === "Enter" && mode === "signin" && submitSignIn()}
+            placeholder={mode === "signup" ? "Create a password" : "Password"}
+            className="w-full py-3.5 px-4 rounded-2xl text-sm font-medium outline-none border text-center"
+            style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
+          />
+          {mode === "signup" && (
             <input
               type="password" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)}
-              onKeyDown={e => e.key === "Enter" && submitSignup()}
+              onKeyDown={e => e.key === "Enter" && submitSignUp()}
               placeholder="Confirm password"
               className="w-full py-3.5 px-4 rounded-2xl text-sm font-medium outline-none border text-center"
               style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
             />
-            {error && <p className="text-xs font-semibold text-center" style={{ color: "#ef4444" }}>{error}</p>}
-            <button onClick={submitSignup} disabled={busy}
-              className="w-full py-4 rounded-2xl text-white font-bold text-base transition-all hover:opacity-90 active:scale-[0.98] disabled:opacity-40"
-              style={{ background: `linear-gradient(135deg, ${PRIMARY}, #7AAAFD)` }}>
-              {busy ? "Creating…" : "Create Account"}
-            </button>
-            <button onClick={() => setMode("idle")} className="text-xs font-semibold py-1" style={{ color: "var(--muted-foreground)" }}>
-              Back
-            </button>
-          </div>
-        )}
-
-        {mode === "unlock" && needsPasswordSetup && (
-          <div className="w-full flex flex-col gap-3 mt-2">
-            <p className="text-xs text-center -mt-1" style={{ color: "var(--muted-foreground)" }}>
-              This account doesn't have a password yet — set one to keep your schedule private.
-            </p>
-            <input
-              type="password" value={password} onChange={e => setPassword(e.target.value)}
-              placeholder="Create a password" autoFocus
-              className="w-full py-3.5 px-4 rounded-2xl text-sm font-medium outline-none border text-center"
-              style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
-            />
-            <input
-              type="password" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)}
-              onKeyDown={e => e.key === "Enter" && submitPasswordSetup()}
-              placeholder="Confirm password"
-              className="w-full py-3.5 px-4 rounded-2xl text-sm font-medium outline-none border text-center"
-              style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
-            />
-            {error && <p className="text-xs font-semibold text-center" style={{ color: "#ef4444" }}>{error}</p>}
-            <button onClick={submitPasswordSetup} disabled={busy}
-              className="w-full py-4 rounded-2xl text-white font-bold text-base transition-all hover:opacity-90 active:scale-[0.98] disabled:opacity-40"
-              style={{ background: `linear-gradient(135deg, ${PRIMARY}, #7AAAFD)` }}>
-              {busy ? "Saving…" : "Set Password & Continue"}
-            </button>
-          </div>
-        )}
-
-        {mode === "unlock" && !needsPasswordSetup && (
-          <div className="w-full flex flex-col gap-3 mt-2">
-            <input
-              type="password" value={password} onChange={e => setPassword(e.target.value)}
-              onKeyDown={e => e.key === "Enter" && submitUnlock()}
-              placeholder="Password" autoFocus
-              className="w-full py-3.5 px-4 rounded-2xl text-sm font-medium outline-none border text-center"
-              style={{ backgroundColor: "var(--input-background)", color: "var(--foreground)", borderColor: "var(--border)" }}
-            />
-            {error && <p className="text-xs font-semibold text-center" style={{ color: "#ef4444" }}>{error}</p>}
-            <button onClick={submitUnlock} disabled={!password || busy}
-              className="w-full py-4 rounded-2xl text-white font-bold text-base transition-all hover:opacity-90 active:scale-[0.98] disabled:opacity-40"
-              style={{ background: `linear-gradient(135deg, ${PRIMARY}, #7AAAFD)` }}>
-              {busy ? "Checking…" : "Unlock"}
-            </button>
-            <div className="flex items-center justify-center gap-3">
-              <button onClick={() => setMode("idle")} className="text-xs font-semibold py-1" style={{ color: "var(--muted-foreground)" }}>
-                Back
-              </button>
-              <span className="text-xs" style={{ color: "var(--border)" }}>·</span>
-              <button onClick={useDifferentAccount} className="text-xs font-semibold py-1" style={{ color: "var(--muted-foreground)" }}>
-                Use a different account
-              </button>
-            </div>
-          </div>
-        )}
+          )}
+          {error && <p className="text-xs font-semibold text-center" style={{ color: "#ef4444" }}>{error}</p>}
+          {info && <p className="text-xs font-semibold text-center" style={{ color: PRIMARY }}>{info}</p>}
+          <button
+            onClick={mode === "signin" ? submitSignIn : submitSignUp}
+            disabled={busy}
+            className="w-full py-4 rounded-2xl text-white font-bold text-base transition-all hover:opacity-90 active:scale-[0.98] disabled:opacity-40"
+            style={{ background: `linear-gradient(135deg, ${PRIMARY}, #7AAAFD)` }}>
+            {busy ? (mode === "signin" ? "Signing in…" : "Creating…") : (mode === "signin" ? "Sign In" : "Create Account")}
+          </button>
+          <button
+            onClick={() => switchMode(mode === "signin" ? "signup" : "signin")}
+            className="text-xs font-semibold py-1" style={{ color: "var(--muted-foreground)" }}>
+            {mode === "signin" ? "Don't have an account? Create one" : "Already have an account? Sign in"}
+          </button>
+        </div>
       </div>
       <p className="text-[11px] text-center leading-relaxed" style={{ color: "var(--muted-foreground)" }}>
         By continuing, you agree to our<br />Terms of Service and Privacy Policy
@@ -2455,10 +2346,22 @@ function LoginScreen({ onLogin }: { onLogin: (email: string) => void }) {
 export default function App() {
   const [appScreen, setAppScreen] = useState<AppScreen>("splash");
   const [accountEmail, setAccountEmail] = useState<string>("");
-  // Loaded once from localStorage so schedules, categories, and preferences
-  // survive reloads and signing back in — previously only the account email
-  // was persisted, so everything else silently reset every session.
+  // The signed-in Supabase account id — this (not the email) is the real key
+  // for the cloud row, and it's what makes the same schedule show up on any
+  // device once you sign in with the same email + password there too.
+  const [userId, setUserId] = useState<string | null>(null);
+  // Guards against pushing this device's (possibly stale/default) local state
+  // back up to Supabase before the initial cloud fetch for this account has
+  // actually finished — without this, a fresh device could briefly overwrite
+  // real cloud data with its own empty/sample state.
+  const cloudReady = useRef(false);
+
+  // Loaded once from localStorage so there's something to render instantly
+  // (and so the app still works offline). As soon as the cloud fetch below
+  // resolves, this is overwritten with the signed-in account's real data —
+  // that's the actual fix for "data doesn't follow me between devices."
   const [dark, setDark] = useState<boolean>(() => loadJSON(DARK_MODE_KEY, false));
+  const [notifs, setNotifs] = useState<boolean>(() => loadJSON(NOTIFS_KEY, true));
   const [events, setEvents] = useState<CalEvent[]>(() => loadJSON(EVENTS_KEY, INIT_EVENTS));
   const [categories, setCategories] = useState<Category[]>(() => loadJSON(CATEGORIES_KEY, INIT_CATEGORIES));
   const [selectedDate, setSelectedDate] = useState(new Date());
@@ -2468,10 +2371,73 @@ export default function App() {
   const [viewEvent, setViewEvent] = useState<CalEvent | null>(null);
   const [modalDate, setModalDate] = useState<Date>(new Date());
 
-  // Persist to localStorage on every change so nothing is lost on reload or re-login.
-  useEffect(() => { saveJSON(EVENTS_KEY, events); }, [events]);
-  useEffect(() => { saveJSON(CATEGORIES_KEY, categories); }, [categories]);
-  useEffect(() => { saveJSON(DARK_MODE_KEY, dark); }, [dark]);
+  // Pull this account's row down from Supabase and treat it as the source of
+  // truth from here on. If it doesn't exist yet (first time this account has
+  // ever synced), seed it with whatever's already on this device so nothing
+  // already saved here gets lost — every device after this one will then see
+  // that same seeded data.
+  const loadCloudData = async (uid: string) => {
+    cloudReady.current = false;
+    const { data, error } = await supabase.from("user_data").select("*").eq("user_id", uid).maybeSingle();
+    if (error) {
+      console.error("Cloud fetch failed — staying on local data for now:", error);
+      cloudReady.current = true;
+      return;
+    }
+    if (data) {
+      setEvents((data.events as CalEvent[]) ?? []);
+      setCategories((data.categories as Category[]) ?? []);
+      setDark(Boolean(data.dark_mode));
+      setNotifs(data.notifs_enabled !== false);
+    } else {
+      await supabase.from("user_data").upsert({
+        user_id: uid, events, categories, dark_mode: dark, notifs_enabled: notifs,
+        updated_at: new Date().toISOString(),
+      });
+    }
+    cloudReady.current = true;
+  };
+
+  // Restore an existing Supabase session on load (so reopening the installed
+  // PWA doesn't ask you to sign in again on the same device).
+  useEffect(() => {
+    if (!supabaseConfigured) return;
+    supabase.auth.getSession().then(({ data }) => {
+      const session = data.session;
+      if (session?.user) {
+        setAccountEmail(session.user.email || "");
+        setUserId(session.user.id);
+        loadCloudData(session.user.id);
+      }
+    });
+  }, []);
+
+  const handleLoginSuccess = (email: string, uid: string) => {
+    setAccountEmail(email);
+    setUserId(uid);
+    setAppScreen("app");
+    loadCloudData(uid);
+  };
+
+  // Always cache locally (instant reload + offline support), and — once the
+  // initial cloud fetch for this account has completed — push every change
+  // up to Supabase too, debounced so rapid edits don't spam the network.
+  const syncTimer = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    saveJSON(EVENTS_KEY, events);
+    saveJSON(CATEGORIES_KEY, categories);
+    saveJSON(DARK_MODE_KEY, dark);
+    saveJSON(NOTIFS_KEY, notifs);
+    if (!userId || !cloudReady.current) return;
+    window.clearTimeout(syncTimer.current);
+    syncTimer.current = window.setTimeout(() => {
+      supabase.from("user_data").upsert({
+        user_id: userId, events, categories, dark_mode: dark, notifs_enabled: notifs,
+        updated_at: new Date().toISOString(),
+      }).then(({ error }) => { if (error) console.error("Cloud sync failed:", error); });
+    }, 800);
+    return () => window.clearTimeout(syncTimer.current);
+  }, [events, categories, dark, notifs, userId]);
 
   const saveEvent = (e: CalEvent) => {
     setEvents(prev => editEvent ? prev.map(x => x.id === e.id ? e : x) : [...prev, e]);
@@ -2524,10 +2490,21 @@ export default function App() {
     setEvents(prev => prev.map(e => (fromIds.includes(e.categoryId) ? { ...e, categoryId: toId } : e)));
   };
 
-  // Log out returns to the login screen but keeps the saved account, so next
-  // time only "Get Started" is offered — no need to sign in again.
-  const handleLogout = () => { setAccountEmail(""); setAppScreen("login"); };
-  const handleChangeEmail = (email: string) => { saveAccount(email); setAccountEmail(email); };
+  // Log out clears the Supabase session for this device; signing back in
+  // (here or anywhere else) re-fetches this account's cloud data.
+  const handleLogout = () => {
+    supabase.auth.signOut();
+    setAccountEmail("");
+    setUserId(null);
+    cloudReady.current = false;
+    setAppScreen("login");
+  };
+  const handleChangeEmail = (email: string) => {
+    setAccountEmail(email);
+    supabase.auth.updateUser({ email }).then(({ error }) => {
+      if (error) console.error("Email change failed:", error);
+    });
+  };
 
   const NAV = [
     { id: "home" as const,       Icon: Home,        label: "Home" },
@@ -2550,7 +2527,7 @@ export default function App() {
     return (
       <div className={dark ? "dark" : ""}>
         <div className="h-dvh" style={{ fontFamily: "'Plus Jakarta Sans', sans-serif" }}>
-          <LoginScreen onLogin={email => { setAccountEmail(email); setAppScreen("app"); }} />
+          <LoginScreen onLogin={handleLoginSuccess} />
         </div>
       </div>
     );
@@ -2624,6 +2601,8 @@ export default function App() {
                 accountEmail={accountEmail}
                 onChangeEmail={handleChangeEmail}
                 onLogout={handleLogout}
+                notifs={notifs}
+                onToggleNotifs={() => setNotifs(v => !v)}
               />
             )}
           </div>
